@@ -1,0 +1,24 @@
+{
+  "palette_name": "Standard Yarn Palette",
+  "version": "1.0",
+  "colors": [
+    {"id": "Y001", "name": "White", "hex": "#FFFFFF"},
+    {"id": "Y002", "name": "Black", "hex": "#202020"},
+    {"id": "Y003", "name": "Light Grey", "hex": "#BFBFBF"},
+    {"id": "Y004", "name": "Dark Grey", "hex": "#606060"},
+    {"id": "Y005", "name": "Red", "hex": "#D62828"},
+    {"id": "Y006", "name": "Orange", "hex": "#F77F00"},
+    {"id": "Y007", "name": "Yellow", "hex": "#FFD60A"},
+    {"id": "Y008", "name": "Light Green", "hex": "#90BE6D"},
+    {"id": "Y009", "name": "Green", "hex": "#27864A"},
+    {"id": "Y010", "name": "Dark Green", "hex": "#14532D"},
+    {"id": "Y011", "name": "Light Blue", "hex": "#90D5FF"},
+    {"id": "Y012", "name": "Blue", "hex": "#2878B5"},
+    {"id": "Y013", "name": "Dark Blue", "hex": "#173B70"},
+    {"id": "Y014", "name": "Purple", "hex": "#8054A2"},
+    {"id": "Y015", "name": "Pink", "hex": "#F4A7BB"},
+    {"id": "Y016", "name": "Brown", "hex": "#87512D"},
+    {"id": "Y017", "name": "Beige", "hex": "#D8C3A5"},
+    {"id": "Y018", "name": "Cream", "hex": "#F5E6C8"}
+  ]
+}
