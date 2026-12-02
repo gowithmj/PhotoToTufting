@@ -2,12 +2,15 @@ from fastapi.responses import FileResponse
 from export.print_ready import create_print_image, PAPER_SIZES_MM
 
 
+import io
 import json
 import uuid
 from pathlib import Path
 
 import cv2
 import numpy as np
+from PIL import Image
+from pillow_heif import register_heif_opener
 
 from pydantic import BaseModel
 from fastapi import FastAPI, UploadFile, File, HTTPException, Query
@@ -22,6 +25,8 @@ from export.numbered_outline import generate_numbered_outline
 
 BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = BASE_DIR / "outputs"
+
+register_heif_opener()
 
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -128,13 +133,15 @@ async def process_photo(
     allowed_types = {
         "image/jpeg",
         "image/png",
-        "image/webp"
+        "image/webp",
+        "image/heic",
+        "image/heif",
     }
 
     if file.content_type not in allowed_types:
         raise HTTPException(
             status_code=400,
-            detail="Upload a JPG, PNG, or WEBP image."
+            detail="Upload a JPG, PNG, WEBP, HEIC, or HEIF image."
         )
 
     contents = await file.read()
@@ -158,10 +165,16 @@ async def process_photo(
             dtype=np.uint8
         )
 
-        image = cv2.imdecode(
-            image_array,
-            cv2.IMREAD_COLOR
-        )
+        if file.content_type in {"image/heic", "image/heif"}:
+            image = cv2.cvtColor(
+                np.array(Image.open(io.BytesIO(contents)).convert("RGB")),
+                cv2.COLOR_RGB2BGR,
+            )
+        else:
+            image = cv2.imdecode(
+                image_array,
+                cv2.IMREAD_COLOR
+            )
 
         if image is None:
             raise HTTPException(

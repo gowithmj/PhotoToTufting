@@ -8,6 +8,7 @@ import {
   type ChangeEvent,
   type PointerEvent,
 } from "react";
+import { createLocalPattern } from "./local-processor";
 
 const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000";
@@ -77,6 +78,7 @@ type ProcessResult = {
   preview_url: string;
   project_json_url: string;
   numbered_outline_url: string;
+  is_local?: boolean;
 };
 
 type PreviewMode = "both" | "original" | "processed" | "numbered";
@@ -229,6 +231,10 @@ const printPageHeight =
     : [];
 
   useEffect(() => {
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+    }
+
     return () => {
       if (imageUrlRef.current) {
         URL.revokeObjectURL(imageUrlRef.current);
@@ -241,6 +247,10 @@ const printPageHeight =
   }, []);
 
   function getPreviewUrl(url: string) {
+    if (url.startsWith("data:") || url.startsWith("blob:")) {
+      return url;
+    }
+
     if (url.startsWith("http://") || url.startsWith("https://")) {
       return url;
     }
@@ -271,10 +281,12 @@ const printPageHeight =
       "image/jpeg",
       "image/png",
       "image/webp",
+      "image/heic",
+      "image/heif",
     ];
 
     if (!allowedTypes.includes(selectedFile.type)) {
-      setError("Please upload a JPG, PNG or WEBP image.");
+      setError("Please upload a JPG, PNG, WEBP, HEIC or HEIF image.");
       event.target.value = "";
       return;
     }
@@ -529,8 +541,56 @@ const printPageHeight =
     setResult(null);
 
     try {
+      const yarns = selectedYarnIds.map((id) => {
+        const yarn = YARN_PALETTE.find((item) => item.id === id);
+
+        if (!yarn) throw new Error("A selected yarn colour is unavailable.");
+
+        return yarn;
+      });
+      const localPattern = await createLocalPattern(imageToProcess, yarns);
+      const imageId = crypto.randomUUID();
+      const yarnMapping = localPattern.yarns.map((yarn, index) => ({
+        source_color_id: index,
+        yarn_id: yarn.id,
+        yarn_name: yarn.name,
+        yarn_hex: yarn.hex,
+      }));
+      const projectUrl = URL.createObjectURL(
+        new Blob(
+          [JSON.stringify({ image_id: imageId, yarn_mapping: yarnMapping }, null, 2)],
+          { type: "application/json" },
+        ),
+      );
+
+      setResult({
+        status: "success",
+        image_id: imageId,
+        message: "Pattern generated on this device.",
+        settings: {
+          number_of_colours: selectedYarnIds.length,
+          minimum_region_size: minRegionSize,
+          selected_yarn_ids: selectedYarnIds,
+        },
+        image_dimensions: {
+          width: localPattern.width,
+          height: localPattern.height,
+        },
+        total_regions: 0,
+        total_yarn_colours: localPattern.yarns.length,
+        yarn_mapping: yarnMapping,
+        preview_url: localPattern.previewUrl,
+        project_json_url: projectUrl,
+        numbered_outline_url: localPattern.outlineUrl,
+        is_local: true,
+      });
+      setPreviewMode("both");
+      setZoom(100);
+      setSuccess("Pattern generated on this device. No upload was needed.");
+      return;
+
       const formData = new FormData();
-      formData.append("file", imageToProcess);
+      formData.append("file", imageToProcess!);
 
       const params = new URLSearchParams();
 
@@ -700,7 +760,7 @@ const printPageHeight =
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/jpeg,image/png,image/webp"
+                accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif"
                 onChange={handleImageUpload}
                 className="hidden"
               />
@@ -716,7 +776,7 @@ const printPageHeight =
                     Upload your image
                   </span>
                   <span className="mt-1 block text-sm text-gray-400">
-                    JPG, PNG or WEBP · Maximum 10 MB
+                    JPG, PNG, WEBP, HEIC or HEIF · Maximum 10 MB
                   </span>
                 </button>
               ) : (
@@ -882,7 +942,7 @@ const printPageHeight =
               >
                 {isProcessing
                   ? "Processing image..."
-                  : "Generate tufting pattern"}
+                  : "Generate on this device"}
               </button>
             </div>
           </section>
@@ -910,7 +970,7 @@ const printPageHeight =
                     </p>
 
                     <p className="mt-2 text-sm text-gray-500">
-                      Upload an image and click Generate tufting pattern.
+                      Upload an image and generate it on this device.
                     </p>
                   </div>
                 </div>
@@ -937,7 +997,7 @@ const printPageHeight =
                             ? "Original"
                             : mode === "processed"
                               ? "Processed"
-                              : "Numbered outline"}
+                              : "Outline with legend"}
                       </button>
                     ))}
                   </div>
@@ -1034,15 +1094,13 @@ const printPageHeight =
                     {previewMode === "numbered" && (
                       <div>
                         <img
-                          src={`${getPreviewUrl(
-                            result.numbered_outline_url
-                          )}?v=${result.image_id}`}
-                          alt="Numbered tufting outline with yarn colour legend"
+                          src={getPreviewUrl(result.numbered_outline_url)}
+                          alt="Tufting outline with yarn colour legend"
                           className="mx-auto max-h-[750px] max-w-full object-contain"
                         />
 
                         <p className="mt-3 text-center text-xs text-gray-400">
-                          Each number corresponds to a yarn colour in the legend.
+                          The yarn legend lists the colours used in the pattern.
                         </p>
                       </div>
                     )}
@@ -1113,7 +1171,7 @@ const printPageHeight =
                             : "bg-gray-700 text-gray-300"
                         }`}
                       >
-                        Numbered Outline
+                        Outline with legend
                       </button>
                     </div>
 
@@ -1130,8 +1188,8 @@ const printPageHeight =
                           <img
                             src={
                               printPreviewType === "colour"
-                                ? `${API_BASE}${result.preview_url}`
-                                : `${API_BASE}${result.numbered_outline_url}`
+                                ? getPreviewUrl(result.preview_url)
+                                : getPreviewUrl(result.numbered_outline_url)
                             }
                             alt={
                               printPreviewType === "colour"
@@ -1220,14 +1278,16 @@ const printPageHeight =
 
                     <div className="mt-5 flex flex-wrap gap-3">
                       <a
-                        href={`${API_BASE}/download-print-colour/${result.image_id}?paper_size=${printPaperSize}&orientation=${printOrientation}${printPaperSize === "CUSTOM" ? `&width_cm=${customWidthCm}&height_cm=${customHeightCm}` : ""}`}
+                        href={result.is_local ? result.preview_url : `${API_BASE}/download-print-colour/${result.image_id}?paper_size=${printPaperSize}&orientation=${printOrientation}${printPaperSize === "CUSTOM" ? `&width_cm=${customWidthCm}&height_cm=${customHeightCm}` : ""}`}
+                        download={result.is_local ? "tufting_colour_pattern.png" : undefined}
                         className="rounded-xl bg-blue-700 px-4 py-3 text-center text-sm font-semibold hover:bg-blue-600"
                       >
                         Download Print Colour PNG
                       </a>
 
                       <a
-                        href={`${API_BASE}/download-print-outline/${result.image_id}?paper_size=${printPaperSize}&orientation=${printOrientation}${printPaperSize === "CUSTOM" ? `&width_cm=${customWidthCm}&height_cm=${customHeightCm}` : ""}`}
+                        href={result.is_local ? result.numbered_outline_url : `${API_BASE}/download-print-outline/${result.image_id}?paper_size=${printPaperSize}&orientation=${printOrientation}${printPaperSize === "CUSTOM" ? `&width_cm=${customWidthCm}&height_cm=${customHeightCm}` : ""}`}
+                        download={result.is_local ? "tufting_numbered_outline.png" : undefined}
                         className="rounded-xl bg-green-700 px-4 py-3 text-center text-sm font-semibold hover:bg-green-600"
                       >
                         Download Print Outline PNG
@@ -1282,7 +1342,7 @@ const printPageHeight =
 
                           <select
                             value={yarn.yarn_id}
-                            disabled={isReplacing !== null}
+                            disabled={isReplacing !== null || result.is_local}
                             onChange={(event) =>
                               replaceYarnColour(
                                 yarn.yarn_id,
