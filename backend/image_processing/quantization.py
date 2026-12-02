@@ -1,3 +1,4 @@
+
 import cv2
 import numpy as np
 from sklearn.cluster import KMeans
@@ -26,8 +27,8 @@ def quantize_image(
     if image.ndim != 3 or image.shape[2] != 3:
         raise ValueError("Image must have 3 colour channels (BGR).")
 
-    if n_colors not in (8, 10, 12):
-        raise ValueError("Choose 8, 10, or 12 colours.")
+    if n_colors < 2 or n_colors > 18:
+        raise ValueError("Choose between 2 and 18 colours.")
 
     height, width = image.shape[:2]
 

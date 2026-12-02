@@ -1,3 +1,4 @@
+
 import cv2
 import numpy as np
 
@@ -18,7 +19,8 @@ def process_image(
     image: np.ndarray,
     n_colors: int = 10,
     min_region_size: int = 50,
-    max_dimension: int = 1200
+    max_dimension: int = 1200,
+    selected_yarn_ids: list[str] | None = None
 ):
 
     # STEP 1: Preprocess photograph
@@ -28,11 +30,9 @@ def process_image(
     )
 
     # STEP 2: Reduce photograph colours
-    quantized_image, source_palette, label_map = (
-        quantize_image(
-            processed_image,
-            n_colors=n_colors
-        )
+    quantized_image, source_palette, label_map = quantize_image(
+        processed_image,
+        n_colors=n_colors
     )
 
     # STEP 3: Clean small colour regions
@@ -47,8 +47,10 @@ def process_image(
         min_region_size=min_region_size
     )
 
-    # STEP 5: Match source colours to yarn
-    yarn_palette = load_yarn_palette()
+    # STEP 5: Load and match selected yarn colours
+    yarn_palette = load_yarn_palette(
+        selected_yarn_ids=selected_yarn_ids
+    )
 
     matched_palette, yarn_mapping = match_yarn_palette(
         source_palette,
@@ -76,14 +78,12 @@ def process_image(
     for boundary in boundaries["boundaries"]:
 
         region_id = boundary["region_id"]
-
         region = region_lookup.get(region_id)
 
         if region is None:
             continue
 
         colour_id = region["colour_id"]
-
         yarn = yarn_lookup.get(colour_id)
 
         boundary["colour_id"] = colour_id

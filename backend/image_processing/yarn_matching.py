@@ -7,9 +7,10 @@ from pathlib import Path
 from scipy.optimize import linear_sum_assignment
 
 
-def load_yarn_palette(palette_path=None):
+def load_yarn_palette(palette_path=None, selected_yarn_ids=None):
     """
-    Load the standard yarn palette from JSON.
+    Load the standard yarn palette.
+    Optionally filter it to only the yarn IDs selected by the user.
     """
 
     if palette_path is None:
@@ -27,6 +28,27 @@ def load_yarn_palette(palette_path=None):
     if not colors:
         raise ValueError("Yarn palette is empty.")
 
+    if selected_yarn_ids is not None:
+        if not 2 <= len(selected_yarn_ids) <= 18:
+            raise ValueError("Select between 2 and 18 yarn colours.")
+
+        if len(set(selected_yarn_ids)) != len(selected_yarn_ids):
+            raise ValueError("Duplicate yarn colour selections are not allowed.")
+
+        available_ids = {color["id"] for color in colors}
+        unknown_ids = set(selected_yarn_ids) - available_ids
+
+        if unknown_ids:
+            raise ValueError(
+                f"Unknown yarn IDs: {', '.join(sorted(unknown_ids))}"
+            )
+
+        selected_set = set(selected_yarn_ids)
+        colors = [
+            color for color in colors
+            if color["id"] in selected_set
+        ]
+
     yarn_colors = []
     seen_ids = set()
 
@@ -34,14 +56,10 @@ def load_yarn_palette(palette_path=None):
         hex_value = color["hex"].lstrip("#")
 
         if len(hex_value) != 6:
-            raise ValueError(
-                f"Invalid HEX colour: {color['hex']}"
-            )
+            raise ValueError(f"Invalid HEX colour: {color['hex']}")
 
         if color["id"] in seen_ids:
-            raise ValueError(
-                f"Duplicate yarn ID: {color['id']}"
-            )
+            raise ValueError(f"Duplicate yarn ID: {color['id']}")
 
         seen_ids.add(color["id"])
 
@@ -56,23 +74,15 @@ def load_yarn_palette(palette_path=None):
             "bgr": [blue, green, red]
         })
 
+    if not yarn_colors:
+        raise ValueError("No yarn colours available.")
+
     return yarn_colors
 
 
 def match_yarn_palette(source_palette, yarn_colors):
     """
-    Assign distinct yarn colours to source colours whenever
-    enough yarn colours are available.
-
-    Uses global minimum LAB colour distance rather than
-    independently selecting the nearest yarn for every colour.
-
-    If there are more source colours than available yarn colours,
-    some yarn colours must be reused.
-
-    Returns:
-        matched_palette: BGR colours from the yarn palette.
-        mapping: Details of every colour match.
+    Match source colours to the selected yarn palette.
     """
 
     if source_palette is None or len(source_palette) == 0:
@@ -101,8 +111,6 @@ def match_yarn_palette(source_palette, yarn_colors):
         cv2.COLOR_BGR2LAB
     ).reshape(-1, 3).astype(np.float32)
 
-    # Calculate the distance between every source colour
-    # and every available yarn colour.
     distance_matrix = np.linalg.norm(
         source_lab[:, np.newaxis, :] -
         yarn_lab[np.newaxis, :, :],
@@ -115,22 +123,15 @@ def match_yarn_palette(source_palette, yarn_colors):
     assignments = np.full(source_count, -1, dtype=int)
 
     if source_count <= yarn_count:
-        # Enough yarn colours: assign a unique yarn to
-        # every source colour using optimal global matching.
         source_indices, yarn_indices = linear_sum_assignment(
             distance_matrix
         )
-
         assignments[source_indices] = yarn_indices
 
     else:
-        # Not enough yarn colours: assign every available
-        # yarn uniquely first, then reuse the closest yarn
-        # for the remaining source colours.
         source_indices, yarn_indices = linear_sum_assignment(
             distance_matrix.T
         )
-
         assignments[source_indices] = yarn_indices
 
         for source_index in range(source_count):
@@ -143,7 +144,6 @@ def match_yarn_palette(source_palette, yarn_colors):
     mapping = []
 
     for source_index, yarn_index in enumerate(assignments):
-
         selected_yarn = yarn_colors[int(yarn_index)]
 
         matched_palette.append(selected_yarn["bgr"])

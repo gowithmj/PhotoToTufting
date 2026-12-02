@@ -1,10 +1,62 @@
 
 "use client";
 
-import { useState, type ChangeEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type PointerEvent,
+} from "react";
 
 const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000";
+
+const YARN_PALETTE = [
+  { id: "Y001", name: "White", hex: "#FFFFFF" },
+  { id: "Y002", name: "Black", hex: "#202020" },
+  { id: "Y003", name: "Light Grey", hex: "#BFBFBF" },
+  { id: "Y004", name: "Dark Grey", hex: "#606060" },
+  { id: "Y005", name: "Red", hex: "#D62828" },
+  { id: "Y006", name: "Orange", hex: "#F77F00" },
+  { id: "Y007", name: "Yellow", hex: "#FFD60A" },
+  { id: "Y008", name: "Light Green", hex: "#90BE6D" },
+  { id: "Y009", name: "Green", hex: "#27864A" },
+  { id: "Y010", name: "Dark Green", hex: "#14532D" },
+  { id: "Y011", name: "Light Blue", hex: "#90D5FF" },
+  { id: "Y012", name: "Blue", hex: "#2878B5" },
+  { id: "Y013", name: "Dark Blue", hex: "#173B70" },
+  { id: "Y014", name: "Purple", hex: "#8054A2" },
+  { id: "Y015", name: "Pink", hex: "#F4A7BB" },
+  { id: "Y016", name: "Brown", hex: "#87512D" },
+  { id: "Y017", name: "Beige", hex: "#D8C3A5" },
+  { id: "Y018", name: "Cream", hex: "#F5E6C8" },
+];
+
+type CropRect = {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+};
+
+type DragMode =
+  | "move"
+  | "n"
+  | "s"
+  | "e"
+  | "w"
+  | "nw"
+  | "ne"
+  | "sw"
+  | "se";
+
+type YarnMapping = {
+  source_color_id: number;
+  yarn_id: string;
+  yarn_name: string;
+  yarn_hex: string;
+};
 
 type ProcessResult = {
   status: string;
@@ -13,6 +65,7 @@ type ProcessResult = {
   settings: {
     number_of_colours: number;
     minimum_region_size: number;
+    selected_yarn_ids?: string[];
   };
   image_dimensions: {
     width: number;
@@ -20,72 +73,476 @@ type ProcessResult = {
   };
   total_regions: number;
   total_yarn_colours: number;
-  yarn_mapping: {
-    source_color_id: number;
-    yarn_id: string;
-    yarn_name: string;
-    yarn_hex: string;
-  }[];
+  yarn_mapping: YarnMapping[];
   preview_url: string;
   project_json_url: string;
+  numbered_outline_url: string;
 };
 
-type PreviewMode = "both" | "original" | "processed";
+type PreviewMode = "both" | "original" | "processed" | "numbered";
+
+async function createCroppedImage(
+  imageSrc: string,
+  crop: CropRect,
+  naturalWidth: number,
+  naturalHeight: number
+): Promise<Blob> {
+  const image = new Image();
+  image.src = imageSrc;
+
+  await new Promise<void>((resolve, reject) => {
+    image.onload = () => resolve();
+    image.onerror = () => reject(new Error("Could not load image."));
+  });
+
+  const sx = Math.round(crop.x * naturalWidth);
+  const sy = Math.round(crop.y * naturalHeight);
+  const sw = Math.round(crop.w * naturalWidth);
+  const sh = Math.round(crop.h * naturalHeight);
+
+  if (sw < 2 || sh < 2) {
+    throw new Error("Please select a larger crop area.");
+  }
+
+  const canvas = document.createElement("canvas");
+  const context = canvas.getContext("2d");
+
+  if (!context) {
+    throw new Error("Could not create crop canvas.");
+  }
+
+  canvas.width = sw;
+  canvas.height = sh;
+
+  context.drawImage(
+    image,
+    sx,
+    sy,
+    sw,
+    sh,
+    0,
+    0,
+    sw,
+    sh
+  );
+
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) resolve(blob);
+      else reject(new Error("Could not create cropped image."));
+    }, "image/png");
+  });
+}
 
 export default function Home() {
-  const [image, setImage] = useState<string | null>(null);
   const [file, setFile] = useState<File | null>(null);
-  const [fileName, setFileName] = useState("");
-  const [colors, setColors] = useState(10);
-  const [minRegion, setMinRegion] = useState(50);
+  const [image, setImage] = useState<string | null>(null);
+  const [croppedFile, setCroppedFile] = useState<File | null>(null);
+  const [croppedPreview, setCroppedPreview] = useState<string | null>(null);
+  const [filename, setFilename] = useState("");
 
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [selectedYarnIds, setSelectedYarnIds] = useState<string[]>(
+    YARN_PALETTE.slice(0, 10).map((yarn) => yarn.id)
+  );
+
+  const [minRegionSize, setMinRegionSize] = useState(50);
   const [result, setResult] = useState<ProcessResult | null>(null);
-
   const [previewMode, setPreviewMode] = useState<PreviewMode>("both");
-  const [zoom, setZoom] = useState(1);
+  const [zoom, setZoom] = useState(100);
+  const [printPaperSize, setPrintPaperSize] = useState("A4");
+  const [printPreviewType, setPrintPreviewType] = useState<
+  "colour" | "outline"
+>("colour");
+const [printOrientation, setPrintOrientation] = useState<
+  "portrait" | "landscape"
+>("portrait");
+
+const [customWidthCm, setCustomWidthCm] = useState("30");
+const [customHeightCm, setCustomHeightCm] = useState("40");
+    const paperDimensionsCm: Record<string, [number, number]> = {
+  A4: [21, 29.7],
+  A3: [29.7, 42],
+  A2: [42, 59.4],
+  A1: [59.4, 84.1],
+  A0: [84.1, 118.9],
+};
+
+const selectedDimensions: [number, number] =
+  printPaperSize === "CUSTOM"
+    ? [
+        Math.max(Number(customWidthCm) || 1, 1),
+        Math.max(Number(customHeightCm) || 1, 1),
+      ]
+    : paperDimensionsCm[printPaperSize] || [21, 29.7];
+
+const printPageWidth =
+  printOrientation === "landscape"
+    ? selectedDimensions[1]
+    : selectedDimensions[0];
+
+const printPageHeight =
+  printOrientation === "landscape"
+    ? selectedDimensions[0]
+    : selectedDimensions[1];
+
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [isReplacing, setIsReplacing] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+
+  const [isCropOpen, setIsCropOpen] = useState(false);
+
+  const [cropRect, setCropRect] = useState<CropRect>({
+    x: 0.1,
+    y: 0.1,
+    w: 0.8,
+    h: 0.8,
+  });
+
+  const [naturalSize, setNaturalSize] = useState({
+    width: 0,
+    height: 0,
+  });
+
+  const cropFrameRef = useRef<HTMLDivElement>(null);
+
+  const dragRef = useRef<{
+    mode: DragMode;
+    startX: number;
+    startY: number;
+    startRect: CropRect;
+  } | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const imageUrlRef = useRef<string | null>(null);
+  const croppedUrlRef = useRef<string | null>(null);
+
+  const displayImage = croppedPreview || image;
+
+  const uniqueYarnMapping = result
+    ? result.yarn_mapping.filter(
+        (yarn, index, array) =>
+          array.findIndex(
+            (item) => item.yarn_id === yarn.yarn_id
+          ) === index
+      )
+    : [];
+
+  useEffect(() => {
+    return () => {
+      if (imageUrlRef.current) {
+        URL.revokeObjectURL(imageUrlRef.current);
+      }
+
+      if (croppedUrlRef.current) {
+        URL.revokeObjectURL(croppedUrlRef.current);
+      }
+    };
+  }, []);
+
+  function getPreviewUrl(url: string) {
+    if (url.startsWith("http://") || url.startsWith("https://")) {
+      return url;
+    }
+
+    return `${API_BASE}${url}`;
+  }
+
+  function clearCropPreview() {
+    if (croppedUrlRef.current) {
+      URL.revokeObjectURL(croppedUrlRef.current);
+      croppedUrlRef.current = null;
+    }
+
+    setCroppedFile(null);
+    setCroppedPreview(null);
+  }
 
   function handleImageUpload(event: ChangeEvent<HTMLInputElement>) {
     const selectedFile = event.target.files?.[0];
 
     if (!selectedFile) return;
 
-    if (!["image/jpeg", "image/png", "image/webp"].includes(selectedFile.type)) {
+    setError("");
+    setSuccess("");
+    setResult(null);
+
+    const allowedTypes = [
+      "image/jpeg",
+      "image/png",
+      "image/webp",
+    ];
+
+    if (!allowedTypes.includes(selectedFile.type)) {
       setError("Please upload a JPG, PNG or WEBP image.");
+      event.target.value = "";
       return;
     }
 
     if (selectedFile.size > 10 * 1024 * 1024) {
-      setError("Image must be smaller than 10 MB.");
+      setError("Image size must be less than 10 MB.");
+      event.target.value = "";
       return;
     }
 
-    setImage(URL.createObjectURL(selectedFile));
+    if (imageUrlRef.current) {
+      URL.revokeObjectURL(imageUrlRef.current);
+    }
+
+    clearCropPreview();
+
+    const imageUrl = URL.createObjectURL(selectedFile);
+    imageUrlRef.current = imageUrl;
+
     setFile(selectedFile);
-    setFileName(selectedFile.name);
-    setError("");
+    setImage(imageUrl);
+    setFilename(selectedFile.name);
+    setIsCropOpen(false);
+    setCropRect({
+      x: 0.1,
+      y: 0.1,
+      w: 0.8,
+      h: 0.8,
+    });
+  }
+
+  function removeImage() {
+    if (imageUrlRef.current) {
+      URL.revokeObjectURL(imageUrlRef.current);
+      imageUrlRef.current = null;
+    }
+
+    clearCropPreview();
+
+    setFile(null);
+    setImage(null);
+    setFilename("");
     setResult(null);
-    setPreviewMode("both");
-    setZoom(1);
+    setError("");
+    setSuccess("");
+    setIsCropOpen(false);
+
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+  }
+
+  function handleYarnSelection(yarnId: string) {
+    setError("");
+    setSuccess("");
+
+    setSelectedYarnIds((current) => {
+      if (current.includes(yarnId)) {
+        if (current.length <= 2) {
+          setError("Please select at least 2 yarn colours.");
+          return current;
+        }
+
+        return current.filter((id) => id !== yarnId);
+      }
+
+      if (current.length >= 18) {
+        setError("You can select a maximum of 18 yarn colours.");
+        return current;
+      }
+
+      return [...current, yarnId];
+    });
+  }
+
+  function openCropTool() {
+    if (!image) return;
+
+    setCropRect({
+      x: 0.1,
+      y: 0.1,
+      w: 0.8,
+      h: 0.8,
+    });
+
+    setError("");
+    setIsCropOpen(true);
+  }
+
+  function beginCropDrag(
+    event: PointerEvent<HTMLDivElement>,
+    mode: DragMode
+  ) {
+    event.preventDefault();
+    event.stopPropagation();
+
+    const frame = cropFrameRef.current;
+    if (!frame) return;
+
+    const bounds = frame.getBoundingClientRect();
+
+    dragRef.current = {
+      mode,
+      startX: (event.clientX - bounds.left) / bounds.width,
+      startY: (event.clientY - bounds.top) / bounds.height,
+      startRect: { ...cropRect },
+    };
+
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function moveCropDrag(event: PointerEvent<HTMLDivElement>) {
+    if (!dragRef.current || !cropFrameRef.current) return;
+
+    const bounds = cropFrameRef.current.getBoundingClientRect();
+
+    const currentX =
+      (event.clientX - bounds.left) / bounds.width;
+
+    const currentY =
+      (event.clientY - bounds.top) / bounds.height;
+
+    const dx = currentX - dragRef.current.startX;
+    const dy = currentY - dragRef.current.startY;
+
+    const start = dragRef.current.startRect;
+    const mode = dragRef.current.mode;
+    const minSize = 0.04;
+
+    let left = start.x;
+    let top = start.y;
+    let right = start.x + start.w;
+    let bottom = start.y + start.h;
+
+    if (mode === "move") {
+      left = Math.max(0, Math.min(1 - start.w, start.x + dx));
+      top = Math.max(0, Math.min(1 - start.h, start.y + dy));
+
+      setCropRect({
+        ...start,
+        x: left,
+        y: top,
+      });
+
+      return;
+    }
+
+    if (mode.includes("w")) {
+      left = Math.max(
+        0,
+        Math.min(right - minSize, start.x + dx)
+      );
+    }
+
+    if (mode.includes("e")) {
+      right = Math.min(
+        1,
+        Math.max(left + minSize, start.x + start.w + dx)
+      );
+    }
+
+    if (mode.includes("n")) {
+      top = Math.max(
+        0,
+        Math.min(bottom - minSize, start.y + dy)
+      );
+    }
+
+    if (mode.includes("s")) {
+      bottom = Math.min(
+        1,
+        Math.max(top + minSize, start.y + start.h + dy)
+      );
+    }
+
+    setCropRect({
+      x: left,
+      y: top,
+      w: right - left,
+      h: bottom - top,
+    });
+  }
+
+  function endCropDrag() {
+    dragRef.current = null;
+  }
+
+  async function applyCrop() {
+    if (!image || !naturalSize.width || !naturalSize.height) {
+      setError("Please wait for the image to load.");
+      return;
+    }
+
+    try {
+      setError("");
+      setSuccess("");
+
+      const blob = await createCroppedImage(
+        image,
+        cropRect,
+        naturalSize.width,
+        naturalSize.height
+      );
+
+      const newFile = new File(
+        [blob],
+        `${filename.replace(/\.[^/.]+$/, "")}-cropped.png`,
+        { type: "image/png" }
+      );
+
+      if (croppedUrlRef.current) {
+        URL.revokeObjectURL(croppedUrlRef.current);
+      }
+
+      const previewUrl = URL.createObjectURL(blob);
+      croppedUrlRef.current = previewUrl;
+
+      setCroppedFile(newFile);
+      setCroppedPreview(previewUrl);
+      setResult(null);
+      setIsCropOpen(false);
+
+      setSuccess(
+        "Crop applied. Your cropped image is ready to process."
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not crop image."
+      );
+    }
   }
 
   async function processImage() {
-    if (!file) {
+    const imageToProcess = croppedFile || file;
+
+    if (!imageToProcess) {
       setError("Please upload an image first.");
       return;
     }
 
-    setLoading(true);
+    if (
+      selectedYarnIds.length < 2 ||
+      selectedYarnIds.length > 18
+    ) {
+      setError("Please select between 2 and 18 yarn colours.");
+      return;
+    }
+
+    setIsProcessing(true);
     setError("");
+    setSuccess("");
     setResult(null);
 
     try {
       const formData = new FormData();
-      formData.append("file", file);
+      formData.append("file", imageToProcess);
+
+      const params = new URLSearchParams();
+
+      params.append("n_colors", String(selectedYarnIds.length));
+      params.append("min_region_size", String(minRegionSize));
+
+      selectedYarnIds.forEach((id) => {
+        params.append("selected_yarn_ids", id);
+      });
 
       const response = await fetch(
-        `${API_BASE}/process?n_colors=${colors}&min_region_size=${minRegion}`,
+        `${API_BASE}/process?${params.toString()}`,
         {
           method: "POST",
           body: formData,
@@ -96,464 +553,947 @@ export default function Home() {
 
       if (!response.ok) {
         throw new Error(
-          data.detail || "Image processing failed. Please try again."
+          data.detail || data.message || "Image processing failed."
         );
       }
 
-      setResult(data as ProcessResult);
+      setResult(data);
       setPreviewMode("both");
-      setZoom(1);
+      setZoom(100);
+
+      setSuccess(
+        "Your tufting pattern and numbered outline have been created successfully."
+      );
     } catch (err) {
       setError(
-        err instanceof Error
-          ? err.message
-          : "Unable to connect to the Python backend."
+        err instanceof Error ? err.message : "Something went wrong."
       );
     } finally {
-      setLoading(false);
+      setIsProcessing(false);
     }
   }
 
-  function removeImage() {
-    if (image) {
-      URL.revokeObjectURL(image);
-    }
+  async function replaceYarnColour(
+    oldYarnId: string,
+    newYarnId: string
+  ) {
+    if (!result || oldYarnId === newYarnId) return;
 
-    setImage(null);
-    setFile(null);
-    setFileName("");
-    setResult(null);
+    setIsReplacing(oldYarnId);
     setError("");
-    setPreviewMode("both");
-    setZoom(1);
+    setSuccess("");
+
+    try {
+      const response = await fetch(`${API_BASE}/replace-colour`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          image_id: result.image_id,
+          old_yarn_id: oldYarnId,
+          new_yarn_id: newYarnId,
+        }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          data.detail || data.message || "Could not replace yarn colour."
+        );
+      }
+
+      setResult((current) => {
+        if (!current) return current;
+
+        const cacheVersion = Date.now();
+
+        return {
+          ...current,
+          yarn_mapping: data.yarn_mapping,
+          total_yarn_colours: data.total_yarn_colours,
+          preview_url: `${data.preview_url}?v=${cacheVersion}`,
+          project_json_url: data.project_json_url,
+          numbered_outline_url: `${data.numbered_outline_url}?v=${cacheVersion}`,
+          message: data.message || current.message,
+        };
+      });
+
+      setSuccess(`${oldYarnId} has been replaced with ${newYarnId}.`);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not replace colour."
+      );
+    } finally {
+      setIsReplacing(null);
+    }
   }
 
-  const previewImageClass =
-    "max-h-[420px] w-full rounded-lg object-contain transition-transform duration-200";
+  function renderProcessedImage() {
+    if (!result) return null;
+
+    return (
+      <img
+        src={getPreviewUrl(result.preview_url)}
+        alt="Processed tufting pattern"
+        className="max-h-[650px] max-w-full object-contain"
+        style={{ width: `${zoom}%` }}
+      />
+    );
+  }
+
+  const handles: {
+    mode: DragMode;
+    className: string;
+  }[] = [
+    { mode: "nw", className: "-left-2 -top-2 cursor-nwse-resize" },
+    { mode: "n", className: "left-1/2 -top-2 -translate-x-1/2 cursor-ns-resize" },
+    { mode: "ne", className: "-right-2 -top-2 cursor-nesw-resize" },
+    { mode: "e", className: "-right-2 top-1/2 -translate-y-1/2 cursor-ew-resize" },
+    { mode: "se", className: "-bottom-2 -right-2 cursor-nwse-resize" },
+    { mode: "s", className: "-bottom-2 left-1/2 -translate-x-1/2 cursor-ns-resize" },
+    { mode: "sw", className: "-bottom-2 -left-2 cursor-nesw-resize" },
+    { mode: "w", className: "-left-2 top-1/2 -translate-y-1/2 cursor-ew-resize" },
+  ];
 
   return (
-    <main className="min-h-screen bg-[#f6f5f1] text-[#252525]">
-      <header className="flex items-center justify-between border-b border-gray-200 bg-white px-8 py-5">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">
-            TUFTING<span className="text-orange-500">.</span>STUDIO
+    <main
+          suppressHydrationWarning
+          className="min-h-screen bg-gray-950 px-4 py-8 text-white sm:px-8"
+        >
+      <div className="mx-auto max-w-7xl">
+        <header className="mb-8">
+          <p className="mb-2 text-sm font-semibold uppercase tracking-[0.25em] text-purple-400">
+            TUFTING.STUDIO
+          </p>
+
+          <h1 className="text-3xl font-bold sm:text-4xl">
+            Photo to Tufting Studio
           </h1>
-          <p className="mt-1 text-xs tracking-widest text-gray-500">
-            PHOTO TO TUFTING PATTERN
+
+          <p className="mt-2 text-gray-400">
+            Turn your photos into solid-colour tufting patterns.
           </p>
-        </div>
+        </header>
 
-        <div className="rounded-full bg-green-50 px-4 py-2 text-sm text-green-700">
-          ● Studio Ready
-        </div>
-      </header>
+        {error && (
+          <div className="mb-5 rounded-lg border border-red-700 bg-red-950/60 p-4 text-red-200">
+            {error}
+          </div>
+        )}
 
-      <section className="mx-auto max-w-6xl px-6 py-12">
-        <div className="mb-10">
-          <p className="mb-3 text-sm font-semibold uppercase tracking-widest text-orange-500">
-            Your creative workspace
-          </p>
+        {success && (
+          <div className="mb-5 rounded-lg border border-green-700 bg-green-950/50 p-4 text-green-200">
+            {success}
+          </div>
+        )}
 
-          <h2 className="text-4xl font-bold tracking-tight md:text-5xl">
-            Turn photos into
-            <br />
-            <span className="text-orange-500">tufting patterns.</span>
-          </h2>
+        <div className="grid gap-6 lg:grid-cols-[380px_1fr]">
+          <section className="space-y-6">
+            {/* UPLOAD IMAGE */}
+            <div className="rounded-2xl border border-gray-800 bg-gray-900 p-5">
+              <h2 className="mb-4 text-xl font-semibold">
+                1. Upload image
+              </h2>
 
-          <p className="mt-4 max-w-xl text-gray-500">
-            Upload your image, choose your yarn colours and create clean,
-            editable patterns for your next rug.
-          </p>
-        </div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                onChange={handleImageUpload}
+                className="hidden"
+              />
 
-        <div className="grid gap-8 lg:grid-cols-5">
-          <div className="space-y-6 lg:col-span-3">
-            <div className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
-              <div className="mb-5 flex items-center justify-between">
-                <h3 className="text-lg font-bold">01. Upload Image</h3>
-                <span className="text-xs text-gray-400">
-                  JPG / PNG / WEBP
-                </span>
-              </div>
+              {!image ? (
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="w-full rounded-xl border-2 border-dashed border-gray-600 px-4 py-10 text-center hover:border-purple-400 hover:bg-gray-800"
+                >
+                  <span className="block text-3xl">＋</span>
+                  <span className="mt-2 block font-medium">
+                    Upload your image
+                  </span>
+                  <span className="mt-1 block text-sm text-gray-400">
+                    JPG, PNG or WEBP · Maximum 10 MB
+                  </span>
+                </button>
+              ) : (
+                <div>
+                  <div className="overflow-hidden rounded-xl bg-gray-800">
+                    <img
+                      src={displayImage || ""}
+                      alt="Uploaded image"
+                      className="max-h-64 w-full object-contain"
+                    />
+                  </div>
 
-              <label className="flex min-h-[350px] cursor-pointer flex-col items-center justify-center overflow-hidden rounded-xl border-2 border-dashed border-gray-300 bg-gray-50 p-6 text-center transition hover:border-orange-400 hover:bg-orange-50">
-                {image ? (
-                  <img
-                    src={image}
-                    alt="Uploaded image preview"
-                    className="max-h-[320px] max-w-full rounded-lg object-contain"
-                  />
-                ) : (
-                  <>
-                    <div className="mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-orange-100 text-3xl">
-                      ↑
-                    </div>
+                  <p className="mt-3 break-all text-sm text-gray-300">
+                    {croppedFile ? croppedFile.name : filename}
+                  </p>
 
-                    <h4 className="text-lg font-semibold">
-                      Drop your image here
-                    </h4>
-
-                    <p className="mt-2 text-sm text-gray-500">
-                      or click to browse your files
+                  {croppedFile && (
+                    <p className="mt-1 text-xs text-green-400">
+                      Cropped image selected for processing
                     </p>
+                  )}
 
-                    <span className="mt-5 rounded-lg bg-[#252525] px-6 py-3 text-sm font-semibold text-white">
-                      Choose Image
-                    </span>
-                  </>
-                )}
+                  <div className="mt-4 grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={openCropTool}
+                      className="rounded-lg bg-purple-700 px-3 py-2 text-sm font-medium hover:bg-purple-600"
+                    >
+                      Crop image
+                    </button>
 
-                <input
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp"
-                  className="hidden"
-                  onChange={handleImageUpload}
-                />
-              </label>
+                    <button
+                      type="button"
+                      onClick={removeImage}
+                      className="rounded-lg bg-gray-700 px-3 py-2 text-sm font-medium hover:bg-gray-600"
+                    >
+                      Remove image
+                    </button>
+                  </div>
 
-              {fileName && (
-                <div className="mt-4 flex items-center justify-between rounded-lg bg-green-50 p-3 text-sm">
-                  <span className="truncate text-green-800">{fileName}</span>
+                  {croppedFile && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearCropPreview();
+                        setResult(null);
+                        setSuccess("Original image restored.");
+                      }}
+                      className="mt-2 w-full rounded-lg border border-gray-600 px-3 py-2 text-sm hover:bg-gray-800"
+                    >
+                      Reset crop
+                    </button>
+                  )}
 
                   <button
-                    onClick={removeImage}
-                    className="ml-3 font-semibold text-red-500"
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="mt-2 w-full rounded-lg border border-gray-600 px-3 py-2 text-sm hover:bg-gray-800"
                   >
-                    Remove
+                    Choose another image
                   </button>
                 </div>
               )}
             </div>
-          </div>
 
-          <div className="space-y-6 lg:col-span-2">
-            <div className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
-              <h3 className="mb-6 text-lg font-bold">
-                02. Pattern Settings
-              </h3>
+            {/* YARN SELECTION */}
+            <div className="rounded-2xl border border-gray-800 bg-gray-900 p-5">
+              <h2 className="mb-2 text-xl font-semibold">
+                2. Choose yarn colours
+              </h2>
 
-              <div className="mb-7">
-                <label className="mb-3 block text-sm font-semibold">
-                  Number of yarn colours
-                </label>
+              <p className="mb-4 text-sm text-gray-400">
+                Select the exact yarn colours you want to use.
+              </p>
 
-                <div className="grid grid-cols-3 gap-3">
-                  {[8, 10, 12].map((number) => (
+              <div className="mb-4 flex items-center justify-between">
+                <span className="text-sm text-gray-300">
+                  Selected colours
+                </span>
+
+                <span className="rounded-full bg-purple-700 px-3 py-1 text-sm font-semibold">
+                  {selectedYarnIds.length} / 18
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                {YARN_PALETTE.map((yarn) => {
+                  const isSelected = selectedYarnIds.includes(yarn.id);
+
+                  return (
                     <button
-                      key={number}
-                      onClick={() => setColors(number)}
-                      className={`rounded-xl border p-4 font-bold transition ${
-                        colors === number
-                          ? "border-orange-500 bg-orange-50 text-orange-600"
-                          : "border-gray-200 hover:border-gray-400"
+                      key={yarn.id}
+                      type="button"
+                      onClick={() => handleYarnSelection(yarn.id)}
+                      className={`rounded-lg border p-2 text-left transition ${
+                        isSelected
+                          ? "border-purple-400 bg-purple-950/50"
+                          : "border-gray-700 bg-gray-800 hover:border-gray-500"
                       }`}
                     >
-                      {number}
+                      <span
+                        className="mb-2 block h-7 w-full rounded border border-gray-500"
+                        style={{ backgroundColor: yarn.hex }}
+                      />
+
+                      <span className="block text-xs font-semibold">
+                        {yarn.id}
+                      </span>
+
+                      <span className="block truncate text-xs text-gray-400">
+                        {yarn.name}
+                      </span>
+
+                      <span className="mt-1 block text-xs">
+                        {isSelected ? "✓ Selected" : "Select"}
+                      </span>
                     </button>
-                  ))}
-                </div>
+                  );
+                })}
               </div>
 
-              <div className="mb-7">
-                <div className="mb-3 flex justify-between">
-                  <label className="text-sm font-semibold">
-                    Minimum region size
-                  </label>
-
-                  <span className="font-bold text-orange-500">
-                    {minRegion} px
-                  </span>
-                </div>
-
-                <input
-                  type="range"
-                  min="1"
-                  max="500"
-                  value={minRegion}
-                  onChange={(e) => setMinRegion(Number(e.target.value))}
-                  className="w-full accent-orange-500"
-                />
-
-                <p className="mt-2 text-xs text-gray-400">
-                  Controls how small details are handled.
-                </p>
-              </div>
-
-              <div className="rounded-xl bg-gray-50 p-4">
-                <h4 className="mb-2 text-sm font-semibold">Your settings</h4>
-
-                <div className="flex justify-between py-1 text-sm text-gray-500">
-                  <span>Yarn colours</span>
-                  <span className="font-semibold text-gray-800">
-                    {colors}
-                  </span>
-                </div>
-
-                <div className="flex justify-between py-1 text-sm text-gray-500">
-                  <span>Minimum region</span>
-                  <span className="font-semibold text-gray-800">
-                    {minRegion} px
-                  </span>
-                </div>
-              </div>
-
-              <button
-                disabled={!file || loading}
-                onClick={processImage}
-                className="mt-6 w-full rounded-xl bg-orange-500 py-4 font-bold text-white transition hover:bg-orange-600 disabled:cursor-not-allowed disabled:bg-gray-300"
-              >
-                {loading ? "Processing image..." : "Process Image →"}
-              </button>
-
-              <p className="mt-3 text-center text-xs text-gray-400">
-                Maximum image size: 10 MB
-              </p>
-            </div>
-          </div>
-        </div>
-
-        {error && (
-          <div className="mt-8 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
-            <strong>Processing error:</strong> {error}
-          </div>
-        )}
-
-        {loading && (
-          <div className="mt-8 rounded-xl border border-orange-200 bg-orange-50 p-6 text-center">
-            <p className="font-semibold text-orange-700">
-              Processing your image...
-            </p>
-            <p className="mt-2 text-sm text-gray-500">
-              Your photo is being converted into tufting regions and matched
-              with yarn colours. Please wait.
-            </p>
-          </div>
-        )}
-
-        {result && (
-          <section className="mt-12 rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
-            <div className="mb-6">
-              <p className="text-sm font-semibold uppercase tracking-widest text-green-600">
-                Processing completed
-              </p>
-
-              <h3 className="mt-2 text-2xl font-bold">
-                03. Your Tufting Preview
-              </h3>
-
-              <p className="mt-2 text-sm text-gray-500">
-                {result.message}
+              <p className="mt-3 text-xs text-gray-500">
+                Minimum 2 colours · Maximum 18 colours
               </p>
             </div>
 
-            {/* Preview controls */}
-            <div className="mb-5 flex flex-wrap items-center justify-between gap-4">
-              <h4 className="text-lg font-bold">
-                Original vs Processed
-              </h4>
+            {/* PROCESSING SETTINGS */}
+            <div className="rounded-2xl border border-gray-800 bg-gray-900 p-5">
+              <h2 className="mb-4 text-xl font-semibold">
+                3. Processing settings
+              </h2>
 
-              <div className="flex flex-wrap gap-2">
-                {[
-                  { value: "both", label: "Side by Side" },
-                  { value: "original", label: "Original" },
-                  { value: "processed", label: "Processed" },
-                ].map((mode) => (
-                  <button
-                    key={mode.value}
-                    onClick={() =>
-                      setPreviewMode(mode.value as PreviewMode)
-                    }
-                    className={`rounded-lg border px-3 py-2 text-xs font-semibold transition ${
-                      previewMode === mode.value
-                        ? "border-orange-500 bg-orange-50 text-orange-600"
-                        : "border-gray-200 bg-white hover:border-gray-400"
-                    }`}
-                  >
-                    {mode.label}
-                  </button>
-                ))}
+              <div className="flex items-center justify-between">
+                <label className="text-sm text-gray-300">
+                  Minimum region size
+                </label>
+
+                <span className="font-semibold text-purple-300">
+                  {minRegionSize}
+                </span>
               </div>
-            </div>
-
-            {/* Zoom controls */}
-            <div className="mb-6 flex flex-wrap items-center gap-3 rounded-xl bg-gray-50 p-4">
-              <span className="text-sm font-semibold">Preview zoom</span>
-
-              <button
-                onClick={() =>
-                  setZoom((current) => Math.max(1, current - 0.1))
-                }
-                disabled={zoom <= 1}
-                className="rounded-lg border border-gray-300 bg-white px-3 py-2 font-bold disabled:opacity-40"
-              >
-                −
-              </button>
 
               <input
                 type="range"
                 min="1"
-                max="2"
-                step="0.1"
-                value={zoom}
-                onChange={(e) => setZoom(Number(e.target.value))}
-                className="w-32 accent-orange-500"
+                max="300"
+                value={minRegionSize}
+                onChange={(event) =>
+                  setMinRegionSize(Number(event.target.value))
+                }
+                className="mt-4 w-full accent-purple-500"
               />
 
-              <button
-                onClick={() =>
-                  setZoom((current) => Math.min(2, current + 0.1))
-                }
-                disabled={zoom >= 2}
-                className="rounded-lg border border-gray-300 bg-white px-3 py-2 font-bold disabled:opacity-40"
-              >
-                +
-              </button>
-
-              <span className="min-w-12 text-sm font-semibold text-orange-600">
-                {Math.round(zoom * 100)}%
-              </span>
+              <p className="mt-2 text-xs text-gray-500">
+                Higher values remove more small regions. Lower values preserve more detail.
+              </p>
 
               <button
-                onClick={() => setZoom(1)}
-                className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-semibold hover:bg-gray-100"
+                type="button"
+                onClick={processImage}
+                disabled={!file || isProcessing}
+                className="mt-6 w-full rounded-xl bg-purple-600 px-5 py-3 font-semibold hover:bg-purple-500 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                Reset
+                {isProcessing
+                  ? "Processing image..."
+                  : "Generate tufting pattern"}
               </button>
             </div>
+          </section>
 
-            {/* Image comparison */}
-            <div
-              className={`grid gap-6 ${
-                previewMode === "both" ? "md:grid-cols-2" : "grid-cols-1"
-              }`}
-            >
-              {(previewMode === "both" || previewMode === "original") && (
-                <div className="overflow-hidden rounded-xl border border-gray-200">
-                  <div className="border-b border-gray-200 bg-gray-50 px-4 py-3">
-                    <h5 className="font-semibold">Original photograph</h5>
-                    <p className="text-xs text-gray-500">
-                      Your uploaded image
-                    </p>
-                  </div>
+          {/* PATTERN PREVIEW */}
+          <section className="min-w-0 space-y-6">
+            <div className="rounded-2xl border border-gray-800 bg-gray-900 p-5">
+              <div className="mb-5">
+                <h2 className="text-xl font-semibold">
+                  Pattern preview
+                </h2>
 
-                  <div className="flex min-h-64 items-center justify-center overflow-auto bg-gray-100 p-3">
-                    {image && (
-                      <img
-                        src={image}
-                        alt="Original uploaded photograph"
-                        className={previewImageClass}
-                        style={{ transform: `scale(${zoom})` }}
-                      />
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {(previewMode === "both" || previewMode === "processed") && (
-                <div className="overflow-hidden rounded-xl border border-gray-200">
-                  <div className="border-b border-gray-200 bg-gray-50 px-4 py-3">
-                    <h5 className="font-semibold">Tufting pattern</h5>
-                    <p className="text-xs text-gray-500">
-                      Simplified solid-colour design
-                    </p>
-                  </div>
-
-                  <div className="flex min-h-64 items-center justify-center overflow-auto bg-gray-100 p-3">
-                    <img
-                      src={`${API_BASE}${result.preview_url}`}
-                      alt="Processed tufting pattern"
-                      className={previewImageClass}
-                      style={{ transform: `scale(${zoom})` }}
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Processing information and yarn palette */}
-            <div className="mt-8 grid gap-8 md:grid-cols-2">
-              <div>
-                <h4 className="mb-3 font-semibold">
-                  Processing information
-                </h4>
-
-                <div className="space-y-3 rounded-xl bg-gray-50 p-5 text-sm">
-                  <div className="flex justify-between">
-                    <span className="text-gray-500">Image dimensions</span>
-                    <strong>
-                      {result.image_dimensions.width} ×{" "}
-                      {result.image_dimensions.height}
-                    </strong>
-                  </div>
-
-                  <div className="flex justify-between">
-                    <span className="text-gray-500">Total regions</span>
-                    <strong>{result.total_regions}</strong>
-                  </div>
-
-                  <div className="flex justify-between">
-                    <span className="text-gray-500">Unique yarn colours</span>
-                    <strong>
-                      {
-                        new Set(
-                          result.yarn_mapping.map((yarn) => yarn.yarn_id)
-                        ).size
-                      }
-                    </strong>
-                  </div>
-
-                  <div className="flex justify-between">
-                    <span className="text-gray-500">Selected colours</span>
-                    <strong>{result.settings.number_of_colours}</strong>
-                  </div>
-                </div>
+                <p className="mt-1 text-sm text-gray-400">
+                  Your generated tufting design will appear here.
+                </p>
               </div>
 
-              <div>
-                <h4 className="mb-3 font-semibold">
-                  Matched yarn palette
-                </h4>
+              {!result ? (
+                <div className="flex min-h-[350px] items-center justify-center rounded-xl border border-dashed border-gray-700 bg-gray-950 p-6 text-center">
+                  <div>
+                    <div className="mb-3 text-5xl">🧶</div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  {result.yarn_mapping.map((yarn, index) => (
-                    <div
-                      key={`${yarn.yarn_id}-${index}`}
-                      className="flex items-center gap-2 rounded-lg border border-gray-200 p-2"
-                    >
-                      <div
-                        className="h-8 w-8 shrink-0 rounded-md border border-gray-300"
-                        style={{ backgroundColor: yarn.yarn_hex }}
-                      />
+                    <p className="font-medium text-gray-300">
+                      Your pattern will appear here
+                    </p>
 
-                      <div className="min-w-0">
-                        <p className="truncate text-xs font-semibold">
-                          {yarn.yarn_name}
-                        </p>
-                        <p className="text-xs text-gray-400">
-                          {yarn.yarn_id}
+                    <p className="mt-2 text-sm text-gray-500">
+                      Upload an image and click Generate tufting pattern.
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {/* PREVIEW MODE BUTTONS */}
+                  <div className="mb-4 flex flex-wrap gap-2">
+                    {(
+                      ["both", "original", "processed", "numbered"] as PreviewMode[]
+                    ).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => setPreviewMode(mode)}
+                        className={`rounded-lg px-3 py-2 text-sm capitalize ${
+                          previewMode === mode
+                            ? "bg-purple-600 text-white"
+                            : "bg-gray-800 text-gray-300 hover:bg-gray-700"
+                        }`}
+                      >
+                        {mode === "both"
+                          ? "Both images"
+                          : mode === "original"
+                            ? "Original"
+                            : mode === "processed"
+                              ? "Processed"
+                              : "Numbered outline"}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* ZOOM CONTROLS */}
+                  {previewMode !== "numbered" && (
+                    <div className="mb-4 flex items-center gap-3">
+                      <span className="text-sm text-gray-400">
+                        Zoom
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setZoom((value) => Math.max(25, value - 25))
+                        }
+                        className="rounded bg-gray-800 px-3 py-1 hover:bg-gray-700"
+                      >
+                        −
+                      </button>
+
+                      <span className="min-w-12 text-center text-sm">
+                        {zoom}%
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setZoom((value) => Math.min(200, value + 25))
+                        }
+                        className="rounded bg-gray-800 px-3 py-1 hover:bg-gray-700"
+                      >
+                        +
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setZoom(100)}
+                        className="rounded bg-gray-800 px-3 py-1 text-sm hover:bg-gray-700"
+                      >
+                        Reset
+                      </button>
+                    </div>
+                  )}
+
+                  {/* IMAGE PREVIEWS */}
+                  <div className="overflow-auto rounded-xl bg-gray-950 p-3">
+                    {previewMode === "both" && (
+                      <div className="grid gap-4 md:grid-cols-2">
+                        <div>
+                          <p className="mb-2 text-center text-sm text-gray-400">
+                            Original image
+                          </p>
+
+                          <div className="flex min-h-48 items-center justify-center overflow-auto rounded-lg bg-gray-900 p-2">
+                            <img
+                              src={displayImage || ""}
+                              alt="Original uploaded image"
+                              className="max-h-[500px] max-w-full object-contain"
+                              style={{ width: `${zoom}%` }}
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <p className="mb-2 text-center text-sm text-gray-400">
+                            Tufting pattern
+                          </p>
+
+                          <div className="flex min-h-48 items-center justify-center overflow-auto rounded-lg bg-gray-900 p-2">
+                            {renderProcessedImage()}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {previewMode === "original" && (
+                      <div className="flex justify-center">
+                        <img
+                          src={displayImage || ""}
+                          alt="Original uploaded image"
+                          className="max-h-[650px] max-w-full object-contain"
+                          style={{ width: `${zoom}%` }}
+                        />
+                      </div>
+                    )}
+
+                    {previewMode === "processed" && (
+                      <div className="flex justify-center">
+                        {renderProcessedImage()}
+                      </div>
+                    )}
+
+                    {previewMode === "numbered" && (
+                      <div>
+                        <img
+                          src={`${getPreviewUrl(
+                            result.numbered_outline_url
+                          )}?v=${result.image_id}`}
+                          alt="Numbered tufting outline with yarn colour legend"
+                          className="mx-auto max-h-[750px] max-w-full object-contain"
+                        />
+
+                        <p className="mt-3 text-center text-xs text-gray-400">
+                          Each number corresponds to a yarn colour in the legend.
                         </p>
                       </div>
+                    )}
+                  </div>
+
+                  {/* IMAGE INFORMATION */}
+                  <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    <div className="rounded-lg bg-gray-800 p-3">
+                      <p className="text-xs text-gray-400">
+                        Image width
+                      </p>
+                      <p className="mt-1 font-semibold">
+                        {result.image_dimensions.width}px
+                      </p>
                     </div>
+
+                    <div className="rounded-lg bg-gray-800 p-3">
+                      <p className="text-xs text-gray-400">
+                        Image height
+                      </p>
+                      <p className="mt-1 font-semibold">
+                        {result.image_dimensions.height}px
+                      </p>
+                    </div>
+
+                    <div className="rounded-lg bg-gray-800 p-3">
+                      <p className="text-xs text-gray-400">
+                        Regions
+                      </p>
+                      <p className="mt-1 font-semibold">
+                        {result.total_regions}
+                      </p>
+                    </div>
+
+                    <div className="rounded-lg bg-gray-800 p-3">
+                      <p className="text-xs text-gray-400">
+                        Yarn colours
+                      </p>
+                      <p className="mt-1 font-semibold">
+                        {result.total_yarn_colours}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* PRINT PREVIEW */}
+                  <div className="mt-6 rounded-2xl border border-gray-700 bg-gray-900 p-4">
+                    <h3 className="mb-3 text-lg font-semibold">Print Preview</h3>
+
+                    <div className="mb-4 flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setPrintPreviewType("colour")}
+                        className={`rounded-lg px-4 py-2 text-sm font-semibold ${
+                          printPreviewType === "colour"
+                            ? "bg-blue-700 text-white"
+                            : "bg-gray-700 text-gray-300"
+                        }`}
+                      >
+                        Colour Pattern
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setPrintPreviewType("outline")}
+                        className={`rounded-lg px-4 py-2 text-sm font-semibold ${
+                          printPreviewType === "outline"
+                            ? "bg-green-700 text-white"
+                            : "bg-gray-700 text-gray-300"
+                        }`}
+                      >
+                        Numbered Outline
+                      </button>
+                    </div>
+
+                    <div className="flex justify-center rounded-xl bg-gray-800 p-5">
+                      <div
+                        className="relative flex items-center justify-center overflow-hidden bg-white shadow-xl"
+                        style={{
+                          width: "100%",
+                          maxWidth: "320px",
+                          aspectRatio: `${printPageWidth} / ${printPageHeight}`,
+                        }}
+                      >
+                        {result && (
+                          <img
+                            src={
+                              printPreviewType === "colour"
+                                ? `${API_BASE}${result.preview_url}`
+                                : `${API_BASE}${result.numbered_outline_url}`
+                            }
+                            alt={
+                              printPreviewType === "colour"
+                                ? "Colour pattern print preview"
+                                : "Numbered outline print preview"
+                            }
+                            className="h-[calc(100%-24px)] w-[calc(100%-24px)] object-contain"
+                          />
+                        )}
+                      </div>
+                    </div>
+
+                    <p className="mt-3 text-center text-xs text-gray-400">
+                      {printPageWidth} cm × {printPageHeight} cm · {printOrientation}
+                    </p>
+                  </div>
+                  {/* DOWNLOAD BUTTONS - ONE COPY ONLY */}
+                  {/* PRINT SETTINGS AND DOWNLOADS */}
+                  {/* PRINT SETTINGS AND DOWNLOADS */}
+                  <div className="mt-6 rounded-2xl border border-gray-700 bg-gray-900 p-4">
+                    <h3 className="mb-4 text-lg font-semibold">Print-Ready Pattern</h3>
+
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-2 block text-sm">Paper Size</label>
+                        <select
+                          value={printPaperSize}
+                          onChange={(e) => setPrintPaperSize(e.target.value)}
+                          className="w-full rounded-lg border border-gray-600 bg-gray-800 p-3"
+                        >
+                          <option value="A4">A4</option>
+                          <option value="A3">A3</option>
+                          <option value="A2">A2</option>
+                          <option value="A1">A1</option>
+                          <option value="A0">A0</option>
+                          <option value="CUSTOM">Custom Size</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="mb-2 block text-sm">Orientation</label>
+                        <select
+                          value={printOrientation}
+                          onChange={(e) =>
+                            setPrintOrientation(e.target.value as "portrait" | "landscape")
+                          }
+                          className="w-full rounded-lg border border-gray-600 bg-gray-800 p-3"
+                        >
+                          <option value="portrait">Portrait</option>
+                          <option value="landscape">Landscape</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    {printPaperSize === "CUSTOM" && (
+                      <div className="mt-4 grid grid-cols-2 gap-4">
+                        <div>
+                          <label className="mb-2 block text-sm">Width (cm)</label>
+                          <input
+                            type="number"
+                            min="1"
+                            max="200"
+                            value={customWidthCm}
+                            onChange={(e) => setCustomWidthCm(e.target.value)}
+                            className="w-full rounded-lg border border-gray-600 bg-gray-800 p-3"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="mb-2 block text-sm">Height (cm)</label>
+                          <input
+                            type="number"
+                            min="1"
+                            max="200"
+                            value={customHeightCm}
+                            onChange={(e) => setCustomHeightCm(e.target.value)}
+                            className="w-full rounded-lg border border-gray-600 bg-gray-800 p-3"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <p className="mt-3 text-xs text-gray-400">
+                      Print quality: 300 DPI. Pattern proportions are preserved.
+                    </p>
+
+                    <div className="mt-5 flex flex-wrap gap-3">
+                      <a
+                        href={`${API_BASE}/download-print-colour/${result.image_id}?paper_size=${printPaperSize}&orientation=${printOrientation}${printPaperSize === "CUSTOM" ? `&width_cm=${customWidthCm}&height_cm=${customHeightCm}` : ""}`}
+                        className="rounded-xl bg-blue-700 px-4 py-3 text-center text-sm font-semibold hover:bg-blue-600"
+                      >
+                        Download Print Colour PNG
+                      </a>
+
+                      <a
+                        href={`${API_BASE}/download-print-outline/${result.image_id}?paper_size=${printPaperSize}&orientation=${printOrientation}${printPaperSize === "CUSTOM" ? `&width_cm=${customWidthCm}&height_cm=${customHeightCm}` : ""}`}
+                        className="rounded-xl bg-green-700 px-4 py-3 text-center text-sm font-semibold hover:bg-green-600"
+                      >
+                        Download Print Outline PNG
+                      </a>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* YARN COLOUR MAPPING */}
+            {result && (
+              <>
+                <div className="rounded-2xl border border-gray-800 bg-gray-900 p-5">
+                  <h2 className="mb-2 text-xl font-semibold">
+                    Yarn colour mapping
+                  </h2>
+
+                  <p className="mb-4 text-sm text-gray-400">
+                    These are the yarn colours used in your pattern.
+                  </p>
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {uniqueYarnMapping.map((yarn) => (
+                      <div
+                        key={yarn.yarn_id}
+                        className="rounded-xl border border-gray-700 bg-gray-800 p-3"
+                      >
+                        <div className="flex items-center gap-3">
+                          <span
+                            className="h-10 w-10 shrink-0 rounded-lg border border-gray-500"
+                            style={{
+                              backgroundColor: yarn.yarn_hex,
+                            }}
+                          />
+
+                          <div className="min-w-0">
+                            <p className="font-semibold">
+                              {yarn.yarn_id}
+                            </p>
+
+                            <p className="truncate text-sm text-gray-400">
+                              {yarn.yarn_name}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="mt-3">
+                          <label className="mb-1 block text-xs text-gray-400">
+                            Replace with another yarn colour
+                          </label>
+
+                          <select
+                            value={yarn.yarn_id}
+                            disabled={isReplacing !== null}
+                            onChange={(event) =>
+                              replaceYarnColour(
+                                yarn.yarn_id,
+                                event.target.value
+                              )
+                            }
+                            className="w-full rounded-lg border border-gray-600 bg-gray-950 px-3 py-2 text-sm text-white disabled:opacity-50"
+                          >
+                            {YARN_PALETTE.map((option) => (
+                              <option
+                                key={option.id}
+                                value={option.id}
+                              >
+                                {option.id} - {option.name}
+                              </option>
+                            ))}
+                          </select>
+
+                          {isReplacing === yarn.yarn_id && (
+                            <p className="mt-1 text-xs text-purple-300">
+                              Replacing colour...
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* PROJECT INFORMATION */}
+                <div className="rounded-2xl border border-gray-800 bg-gray-900 p-5">
+                  <h2 className="mb-3 text-xl font-semibold">
+                    Project information
+                  </h2>
+
+                  <div className="space-y-2 text-sm text-gray-300">
+                    <p>
+                      <span className="text-gray-500">
+                        Image ID:
+                      </span>{" "}
+                      <span className="break-all">
+                        {result.image_id}
+                      </span>
+                    </p>
+
+                    <p>
+                      <span className="text-gray-500">
+                        Selected colours:
+                      </span>{" "}
+                      {result.total_yarn_colours}
+                    </p>
+
+                    <p>
+                      <span className="text-gray-500">
+                        Total regions:
+                      </span>{" "}
+                      {result.total_regions}
+                    </p>
+
+                    <p>
+                      <span className="text-gray-500">
+                        Minimum region size:
+                      </span>{" "}
+                      {result.settings.minimum_region_size}
+                    </p>
+                  </div>
+
+                  <a
+                    href={getPreviewUrl(result.project_json_url)}
+                    download={`${result.image_id}_project.json`}
+                    className="mt-5 inline-flex rounded-lg bg-purple-700 px-4 py-3 text-sm font-semibold hover:bg-purple-600"
+                  >
+                    Download project JSON
+                  </a>
+                </div>
+              </>
+            )}
+          </section>
+        </div>
+      </div>
+
+      {/* FREE RECTANGLE CROP WINDOW */}
+      {isCropOpen && image && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/90 p-3 sm:p-6">
+          <div className="my-auto w-full max-w-4xl rounded-2xl border border-gray-700 bg-gray-900 p-4 sm:p-6">
+            <div className="mb-4 flex items-center justify-between gap-3">
+              <div>
+                <h2 className="text-xl font-bold">
+                  Free crop selection
+                </h2>
+
+                <p className="mt-1 text-sm text-gray-400">
+                  Drag inside the box to move it. Drag any corner or edge to resize it.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setIsCropOpen(false)}
+                className="rounded-lg bg-gray-800 px-3 py-2 hover:bg-gray-700"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="flex max-h-[65vh] min-h-[250px] items-center justify-center overflow-auto rounded-xl bg-black p-3">
+              <div
+                ref={cropFrameRef}
+                className="relative inline-block max-w-full touch-none select-none"
+                onPointerMove={moveCropDrag}
+                onPointerUp={endCropDrag}
+                onPointerCancel={endCropDrag}
+              >
+                <img
+                  src={image}
+                  alt="Image to crop"
+                  draggable={false}
+                  onLoad={(event) => {
+                    setNaturalSize({
+                      width: event.currentTarget.naturalWidth,
+                      height: event.currentTarget.naturalHeight,
+                    });
+                  }}
+                  className="block max-h-[60vh] max-w-full object-contain"
+                />
+
+                <div
+                  className="pointer-events-none absolute inset-0 bg-black/60"
+                  style={{
+                    clipPath: `polygon(
+                      0% 0%, 100% 0%, 100% 100%, 0% 100%,
+                      0% 0%,
+                      ${cropRect.x * 100}% ${cropRect.y * 100}%,
+                      ${cropRect.x * 100}% ${(cropRect.y + cropRect.h) * 100}%,
+                      ${(cropRect.x + cropRect.w) * 100}% ${(cropRect.y + cropRect.h) * 100}%,
+                      ${(cropRect.x + cropRect.w) * 100}% ${cropRect.y * 100}%,
+                      ${cropRect.x * 100}% ${cropRect.y * 100}%
+                    )`,
+                  }}
+                />
+
+                <div
+                  onPointerDown={(event) =>
+                    beginCropDrag(event, "move")
+                  }
+                  className="absolute cursor-move border-2 border-white"
+                  style={{
+                    left: `${cropRect.x * 100}%`,
+                    top: `${cropRect.y * 100}%`,
+                    width: `${cropRect.w * 100}%`,
+                    height: `${cropRect.h * 100}%`,
+                  }}
+                >
+                  <div className="pointer-events-none absolute inset-0 border border-dashed border-black/70" />
+
+                  {handles.map((handle) => (
+                    <div
+                      key={handle.mode}
+                      onPointerDown={(event) =>
+                        beginCropDrag(event, handle.mode)
+                      }
+                      className={`absolute z-10 h-4 w-4 rounded-sm border-2 border-purple-700 bg-white ${handle.className}`}
+                    />
                   ))}
                 </div>
               </div>
             </div>
 
-            <a
-              href={`${API_BASE}${result.project_json_url}`}
-              target="_blank"
-              rel="noreferrer"
-              className="mt-6 block rounded-xl border border-gray-300 px-4 py-3 text-center text-sm font-semibold transition hover:bg-gray-50"
-            >
-              View Project JSON →
-            </a>
-          </section>
-        )}
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-gray-400">
+                Selected area: {Math.round(cropRect.w * 100)}% wide ×{" "}
+                {Math.round(cropRect.h * 100)}% high
+              </p>
 
-        <footer className="mt-12 border-t border-gray-200 pt-6 text-center text-xs text-gray-400">
-          TUFTING STUDIO · Built for creative rug makers
-        </footer>
-      </section>
+              <button
+                type="button"
+                onClick={() =>
+                  setCropRect({
+                    x: 0,
+                    y: 0,
+                    w: 1,
+                    h: 1,
+                  })
+                }
+                className="rounded-lg border border-gray-600 px-3 py-2 text-sm hover:bg-gray-800"
+              >
+                Select full image
+              </button>
+            </div>
+
+            <div className="mt-5 grid grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => setIsCropOpen(false)}
+                className="rounded-xl border border-gray-600 px-4 py-3 font-medium hover:bg-gray-800"
+              >
+                Cancel
+              </button>
+
+              <button
+                type="button"
+                onClick={applyCrop}
+                disabled={!naturalSize.width || !naturalSize.height}
+                className="rounded-xl bg-purple-600 px-4 py-3 font-semibold hover:bg-purple-500 disabled:opacity-50"
+              >
+                Apply crop
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }
