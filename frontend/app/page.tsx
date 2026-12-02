@@ -90,11 +90,11 @@ async function createCroppedImage(
   naturalHeight: number
 ): Promise<Blob> {
   const image = new Image();
-  image.src = imageSrc;
 
   await new Promise<void>((resolve, reject) => {
     image.onload = () => resolve();
     image.onerror = () => reject(new Error("Could not load image."));
+    image.src = imageSrc;
   });
 
   const sx = Math.round(crop.x * naturalWidth);
@@ -116,17 +116,7 @@ async function createCroppedImage(
   canvas.width = sw;
   canvas.height = sh;
 
-  context.drawImage(
-    image,
-    sx,
-    sy,
-    sw,
-    sh,
-    0,
-    0,
-    sw,
-    sh
-  );
+  context.drawImage(image, sx, sy, sw, sh, 0, 0, sw, sh);
 
   return new Promise<Blob>((resolve, reject) => {
     canvas.toBlob((blob) => {
@@ -134,6 +124,233 @@ async function createCroppedImage(
       else reject(new Error("Could not create cropped image."));
     }, "image/png");
   });
+}
+
+async function loadCanvasImage(src: string): Promise<HTMLImageElement> {
+  const image = new Image();
+
+  await new Promise<void>((resolve, reject) => {
+    image.onload = () => resolve();
+    image.onerror = () => reject(new Error("Could not load pattern image."));
+    image.src = src;
+  });
+
+  return image;
+}
+
+async function shuffleLocalPattern(
+  current: ProcessResult,
+  selectedYarnIds: string[]
+): Promise<ProcessResult> {
+  if (!current.is_local) {
+    throw new Error("Shuffle is available for locally generated patterns.");
+  }
+
+  const currentMapping = current.yarn_mapping;
+
+  if (currentMapping.length < 2) {
+    throw new Error("Your pattern needs at least 2 used yarn colours to shuffle.");
+  }
+
+  const selectedYarns = selectedYarnIds
+    .map((id) => YARN_PALETTE.find((yarn) => yarn.id === id))
+    .filter(
+      (yarn): yarn is (typeof YARN_PALETTE)[number] => Boolean(yarn)
+    );
+
+  if (selectedYarns.length < 2) {
+    throw new Error("Please select at least 2 yarn colours.");
+  }
+
+  if (selectedYarns.length < currentMapping.length) {
+    throw new Error("Please select enough yarn colours for this pattern.");
+  }
+
+  const shuffled = [...selectedYarns];
+
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+  }
+
+  const newColours = shuffled.slice(0, currentMapping.length);
+
+  const sameMapping = currentMapping.every(
+    (old, index) => old.yarn_id === newColours[index].id
+  );
+
+  if (sameMapping) {
+    [newColours[0], newColours[1]] = [
+      newColours[1],
+      newColours[0],
+    ];
+  }
+
+  const newMapping: YarnMapping[] = currentMapping.map(
+    (old, index) => ({
+      source_color_id: old.source_color_id,
+      yarn_id: newColours[index].id,
+      yarn_name: newColours[index].name,
+      yarn_hex: newColours[index].hex,
+    })
+  );
+
+  const previewImage = await loadCanvasImage(current.preview_url);
+  const colourCanvas = document.createElement("canvas");
+
+  colourCanvas.width = previewImage.naturalWidth;
+  colourCanvas.height = previewImage.naturalHeight;
+
+  const colourContext = colourCanvas.getContext("2d", {
+    willReadFrequently: true,
+  });
+
+  if (!colourContext) {
+    throw new Error("Could not create shuffled colour preview.");
+  }
+
+  colourContext.drawImage(previewImage, 0, 0);
+
+  const imageData = colourContext.getImageData(
+    0,
+    0,
+    colourCanvas.width,
+    colourCanvas.height
+  );
+
+  const sourceColours = currentMapping.map((yarn, index) => ({
+    r: parseInt(yarn.yarn_hex.slice(1, 3), 16),
+    g: parseInt(yarn.yarn_hex.slice(3, 5), 16),
+    b: parseInt(yarn.yarn_hex.slice(5, 7), 16),
+    target: newMapping[index],
+  }));
+
+  for (let pixel = 0; pixel < imageData.data.length; pixel += 4) {
+    const r = imageData.data[pixel];
+    const g = imageData.data[pixel + 1];
+    const b = imageData.data[pixel + 2];
+
+    let closestDistance = Infinity;
+    let replacement: YarnMapping | null = null;
+
+    for (const source of sourceColours) {
+      const distance =
+        (r - source.r) ** 2 +
+        (g - source.g) ** 2 +
+        (b - source.b) ** 2;
+
+      if (distance < closestDistance) {
+        closestDistance = distance;
+        replacement = source.target;
+      }
+    }
+
+    if (replacement && closestDistance < 10000) {
+      imageData.data[pixel] = parseInt(
+        replacement.yarn_hex.slice(1, 3),
+        16
+      );
+      imageData.data[pixel + 1] = parseInt(
+        replacement.yarn_hex.slice(3, 5),
+        16
+      );
+      imageData.data[pixel + 2] = parseInt(
+        replacement.yarn_hex.slice(5, 7),
+        16
+      );
+    }
+  }
+
+  colourContext.putImageData(imageData, 0, 0);
+
+  const newPreviewUrl = colourCanvas.toDataURL("image/png");
+
+  const outlineImage = await loadCanvasImage(
+    current.numbered_outline_url
+  );
+
+  const outlineCanvas = document.createElement("canvas");
+  outlineCanvas.width = outlineImage.naturalWidth;
+  outlineCanvas.height = outlineImage.naturalHeight;
+
+  const outlineContext = outlineCanvas.getContext("2d");
+
+  if (!outlineContext) {
+    throw new Error("Could not update the numbered outline.");
+  }
+
+  outlineContext.drawImage(outlineImage, 0, 0);
+
+  const scale =
+    outlineCanvas.width / current.image_dimensions.width;
+
+  const imageHeight = Math.round(
+    current.image_dimensions.height * scale
+  );
+
+  const legendHeight = outlineCanvas.height - imageHeight;
+
+  outlineContext.fillStyle = "#FFFFFF";
+  outlineContext.fillRect(
+    0,
+    imageHeight,
+    outlineCanvas.width,
+    legendHeight
+  );
+
+  outlineContext.font = "12px Arial";
+  outlineContext.textAlign = "left";
+  outlineContext.textBaseline = "alphabetic";
+
+  newMapping.forEach((yarn, index) => {
+    const column = index % 2;
+    const row = Math.floor(index / 2);
+
+    const x = 10 + column * (outlineCanvas.width / 2);
+    const y = imageHeight + 22 + row * 30;
+
+    outlineContext.fillStyle = yarn.yarn_hex;
+    outlineContext.fillRect(x, y - 13, 16, 16);
+
+    outlineContext.strokeStyle = "#000000";
+    outlineContext.strokeRect(x, y - 13, 16, 16);
+
+    outlineContext.fillStyle = "#000000";
+    outlineContext.fillText(
+      `${yarn.yarn_id} - ${yarn.yarn_name}`,
+      x + 23,
+      y
+    );
+  });
+
+  const newOutlineUrl = outlineCanvas.toDataURL("image/png");
+
+  const projectUrl = URL.createObjectURL(
+    new Blob(
+      [
+        JSON.stringify(
+          {
+            image_id: current.image_id,
+            settings: current.settings,
+            yarn_mapping: newMapping,
+          },
+          null,
+          2
+        ),
+      ],
+      { type: "application/json" }
+    )
+  );
+
+  return {
+    ...current,
+    message: "Pattern colours shuffled successfully.",
+    yarn_mapping: newMapping,
+    total_yarn_colours: newMapping.length,
+    preview_url: newPreviewUrl,
+    numbered_outline_url: newOutlineUrl,
+    project_json_url: projectUrl,
+  };
 }
 
 export default function Home() {
@@ -149,43 +366,49 @@ export default function Home() {
 
   const [minRegionSize, setMinRegionSize] = useState(50);
   const [result, setResult] = useState<ProcessResult | null>(null);
+  const [previousResult, setPreviousResult] =
+    useState<ProcessResult | null>(null);
+
   const [previewMode, setPreviewMode] = useState<PreviewMode>("both");
   const [zoom, setZoom] = useState(100);
+
   const [printPaperSize, setPrintPaperSize] = useState("A4");
   const [printPreviewType, setPrintPreviewType] = useState<
-  "colour" | "outline"
->("colour");
-const [printOrientation, setPrintOrientation] = useState<
-  "portrait" | "landscape"
->("portrait");
+    "colour" | "outline"
+  >("colour");
 
-const [customWidthCm, setCustomWidthCm] = useState("30");
-const [customHeightCm, setCustomHeightCm] = useState("40");
-    const paperDimensionsCm: Record<string, [number, number]> = {
-  A4: [21, 29.7],
-  A3: [29.7, 42],
-  A2: [42, 59.4],
-  A1: [59.4, 84.1],
-  A0: [84.1, 118.9],
-};
+  const [printOrientation, setPrintOrientation] = useState<
+    "portrait" | "landscape"
+  >("portrait");
 
-const selectedDimensions: [number, number] =
-  printPaperSize === "CUSTOM"
-    ? [
-        Math.max(Number(customWidthCm) || 1, 1),
-        Math.max(Number(customHeightCm) || 1, 1),
-      ]
-    : paperDimensionsCm[printPaperSize] || [21, 29.7];
+  const [customWidthCm, setCustomWidthCm] = useState("30");
+  const [customHeightCm, setCustomHeightCm] = useState("40");
 
-const printPageWidth =
-  printOrientation === "landscape"
-    ? selectedDimensions[1]
-    : selectedDimensions[0];
+  const paperDimensionsCm: Record<string, [number, number]> = {
+    A4: [21, 29.7],
+    A3: [29.7, 42],
+    A2: [42, 59.4],
+    A1: [59.4, 84.1],
+    A0: [84.1, 118.9],
+  };
 
-const printPageHeight =
-  printOrientation === "landscape"
-    ? selectedDimensions[0]
-    : selectedDimensions[1];
+  const selectedDimensions: [number, number] =
+    printPaperSize === "CUSTOM"
+      ? [
+          Math.max(Number(customWidthCm) || 1, 1),
+          Math.max(Number(customHeightCm) || 1, 1),
+        ]
+      : paperDimensionsCm[printPaperSize] || [21, 29.7];
+
+  const printPageWidth =
+    printOrientation === "landscape"
+      ? selectedDimensions[1]
+      : selectedDimensions[0];
+
+  const printPageHeight =
+    printOrientation === "landscape"
+      ? selectedDimensions[0]
+      : selectedDimensions[1];
 
   const [isProcessing, setIsProcessing] = useState(false);
   const [isReplacing, setIsReplacing] = useState<string | null>(null);
@@ -247,11 +470,12 @@ const printPageHeight =
   }, []);
 
   function getPreviewUrl(url: string) {
-    if (url.startsWith("data:") || url.startsWith("blob:")) {
-      return url;
-    }
-
-    if (url.startsWith("http://") || url.startsWith("https://")) {
+    if (
+      url.startsWith("data:") ||
+      url.startsWith("blob:") ||
+      url.startsWith("http://") ||
+      url.startsWith("https://")
+    ) {
       return url;
     }
 
@@ -276,6 +500,7 @@ const printPageHeight =
     setError("");
     setSuccess("");
     setResult(null);
+    setPreviousResult(null);
 
     const allowedTypes = [
       "image/jpeg",
@@ -310,6 +535,7 @@ const printPageHeight =
     setImage(imageUrl);
     setFilename(selectedFile.name);
     setIsCropOpen(false);
+
     setCropRect({
       x: 0.1,
       y: 0.1,
@@ -330,6 +556,7 @@ const printPageHeight =
     setImage(null);
     setFilename("");
     setResult(null);
+    setPreviousResult(null);
     setError("");
     setSuccess("");
     setIsCropOpen(false);
@@ -343,23 +570,24 @@ const printPageHeight =
     setError("");
     setSuccess("");
 
-    setSelectedYarnIds((current) => {
-      if (current.includes(yarnId)) {
-        if (current.length <= 2) {
-          setError("Please select at least 2 yarn colours.");
-          return current;
-        }
-
-        return current.filter((id) => id !== yarnId);
+    if (selectedYarnIds.includes(yarnId)) {
+      if (selectedYarnIds.length <= 2) {
+        setError("Please select at least 2 yarn colours.");
+        return;
       }
 
-      if (current.length >= 18) {
-        setError("You can select a maximum of 18 yarn colours.");
-        return current;
-      }
+      setSelectedYarnIds((current) =>
+        current.filter((id) => id !== yarnId)
+      );
+      return;
+    }
 
-      return [...current, yarnId];
-    });
+    if (selectedYarnIds.length >= 18) {
+      setError("You can select a maximum of 18 yarn colours.");
+      return;
+    }
+
+    setSelectedYarnIds((current) => [...current, yarnId]);
   }
 
   function openCropTool() {
@@ -507,6 +735,7 @@ const printPageHeight =
       setCroppedFile(newFile);
       setCroppedPreview(previewUrl);
       setResult(null);
+      setPreviousResult(null);
       setIsCropOpen(false);
 
       setSuccess(
@@ -517,6 +746,40 @@ const printPageHeight =
         err instanceof Error ? err.message : "Could not crop image."
       );
     }
+  }
+
+  async function handleShuffleColours() {
+    if (!result) return;
+
+    try {
+      setError("");
+      setSuccess("");
+
+      const selectedIds =
+        result.settings.selected_yarn_ids || selectedYarnIds;
+
+      const shuffledResult = await shuffleLocalPattern(
+        result,
+        selectedIds
+      );
+
+      setPreviousResult(result);
+      setResult(shuffledResult);
+
+      setSuccess("Colours shuffled successfully!");
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not shuffle colours."
+      );
+    }
+  }
+
+  function handleUndoShuffle() {
+    if (!previousResult) return;
+
+    setResult(previousResult);
+    setPreviousResult(null);
+    setSuccess("Previous colour arrangement restored.");
   }
 
   async function processImage() {
@@ -539,28 +802,50 @@ const printPageHeight =
     setError("");
     setSuccess("");
     setResult(null);
+    setPreviousResult(null);
 
     try {
       const yarns = selectedYarnIds.map((id) => {
         const yarn = YARN_PALETTE.find((item) => item.id === id);
 
-        if (!yarn) throw new Error("A selected yarn colour is unavailable.");
+        if (!yarn) {
+          throw new Error("A selected yarn colour is unavailable.");
+        }
 
         return yarn;
       });
-      const localPattern = await createLocalPattern(imageToProcess, yarns);
+
+      const localPattern = await createLocalPattern(
+        imageToProcess,
+        yarns,
+        minRegionSize
+      );
+
       const imageId = crypto.randomUUID();
-      const yarnMapping = localPattern.yarns.map((yarn, index) => ({
-        source_color_id: index,
-        yarn_id: yarn.id,
-        yarn_name: yarn.name,
-        yarn_hex: yarn.hex,
-      }));
+
+      const yarnMapping: YarnMapping[] = localPattern.yarns.map(
+        (yarn, index) => ({
+          source_color_id: index,
+          yarn_id: yarn.id,
+          yarn_name: yarn.name,
+          yarn_hex: yarn.hex,
+        })
+      );
+
       const projectUrl = URL.createObjectURL(
         new Blob(
-          [JSON.stringify({ image_id: imageId, yarn_mapping: yarnMapping }, null, 2)],
-          { type: "application/json" },
-        ),
+          [
+            JSON.stringify(
+              {
+                image_id: imageId,
+                yarn_mapping: yarnMapping,
+              },
+              null,
+              2
+            ),
+          ],
+          { type: "application/json" }
+        )
       );
 
       setResult({
@@ -576,7 +861,7 @@ const printPageHeight =
           width: localPattern.width,
           height: localPattern.height,
         },
-        total_regions: 0,
+        total_regions: localPattern.totalRegions,
         total_yarn_colours: localPattern.yarns.length,
         yarn_mapping: yarnMapping,
         preview_url: localPattern.previewUrl,
@@ -584,46 +869,10 @@ const printPageHeight =
         numbered_outline_url: localPattern.outlineUrl,
         is_local: true,
       });
+
       setPreviewMode("both");
       setZoom(100);
       setSuccess("Pattern generated on this device. No upload was needed.");
-      return;
-
-      const formData = new FormData();
-      formData.append("file", imageToProcess!);
-
-      const params = new URLSearchParams();
-
-      params.append("n_colors", String(selectedYarnIds.length));
-      params.append("min_region_size", String(minRegionSize));
-
-      selectedYarnIds.forEach((id) => {
-        params.append("selected_yarn_ids", id);
-      });
-
-      const response = await fetch(
-        `${API_BASE}/process?${params.toString()}`,
-        {
-          method: "POST",
-          body: formData,
-        }
-      );
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          data.detail || data.message || "Image processing failed."
-        );
-      }
-
-      setResult(data);
-      setPreviewMode("both");
-      setZoom(100);
-
-      setSuccess(
-        "Your tufting pattern and numbered outline have been created successfully."
-      );
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Something went wrong."
@@ -637,7 +886,7 @@ const printPageHeight =
     oldYarnId: string,
     newYarnId: string
   ) {
-    if (!result || oldYarnId === newYarnId) return;
+    if (!result || oldYarnId === newYarnId || result.is_local) return;
 
     setIsReplacing(oldYarnId);
     setError("");
@@ -719,9 +968,9 @@ const printPageHeight =
 
   return (
     <main
-          suppressHydrationWarning
-          className="min-h-screen bg-gray-950 px-4 py-8 text-white sm:px-8"
-        >
+      suppressHydrationWarning
+      className="min-h-screen bg-gray-950 px-4 py-8 text-white sm:px-8"
+    >
       <div className="mx-auto max-w-7xl">
         <header className="mb-8">
           <p className="mb-2 text-sm font-semibold uppercase tracking-[0.25em] text-purple-400">
@@ -823,6 +1072,7 @@ const printPageHeight =
                       onClick={() => {
                         clearCropPreview();
                         setResult(null);
+                        setPreviousResult(null);
                         setSuccess("Original image restored.");
                       }}
                       className="mt-2 w-full rounded-lg border border-gray-600 px-3 py-2 text-sm hover:bg-gray-800"
@@ -976,6 +1226,29 @@ const printPageHeight =
                 </div>
               ) : (
                 <>
+                  {/* SHUFFLE COLOURS */}
+                  <div className="mb-5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <button
+                      type="button"
+                      onClick={handleShuffleColours}
+                      disabled={!result.is_local || isProcessing}
+                      className="flex items-center justify-center gap-2 rounded-xl bg-purple-600 px-5 py-4 text-base font-bold text-white shadow-lg hover:bg-purple-500 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <span className="text-xl">🔀</span>
+                      Shuffle Colours
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleUndoShuffle}
+                      disabled={!previousResult}
+                      className="flex items-center justify-center gap-2 rounded-xl border border-gray-600 bg-gray-800 px-5 py-4 text-base font-semibold text-white hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <span className="text-xl">↶</span>
+                      Undo Shuffle
+                    </button>
+                  </div>
+
                   {/* PREVIEW MODE BUTTONS */}
                   <div className="mb-4 flex flex-wrap gap-2">
                     {(
@@ -1109,36 +1382,28 @@ const printPageHeight =
                   {/* IMAGE INFORMATION */}
                   <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-4">
                     <div className="rounded-lg bg-gray-800 p-3">
-                      <p className="text-xs text-gray-400">
-                        Image width
-                      </p>
+                      <p className="text-xs text-gray-400">Image width</p>
                       <p className="mt-1 font-semibold">
                         {result.image_dimensions.width}px
                       </p>
                     </div>
 
                     <div className="rounded-lg bg-gray-800 p-3">
-                      <p className="text-xs text-gray-400">
-                        Image height
-                      </p>
+                      <p className="text-xs text-gray-400">Image height</p>
                       <p className="mt-1 font-semibold">
                         {result.image_dimensions.height}px
                       </p>
                     </div>
 
                     <div className="rounded-lg bg-gray-800 p-3">
-                      <p className="text-xs text-gray-400">
-                        Regions
-                      </p>
+                      <p className="text-xs text-gray-400">Regions</p>
                       <p className="mt-1 font-semibold">
                         {result.total_regions}
                       </p>
                     </div>
 
                     <div className="rounded-lg bg-gray-800 p-3">
-                      <p className="text-xs text-gray-400">
-                        Yarn colours
-                      </p>
+                      <p className="text-xs text-gray-400">Yarn colours</p>
                       <p className="mt-1 font-semibold">
                         {result.total_yarn_colours}
                       </p>
@@ -1147,7 +1412,9 @@ const printPageHeight =
 
                   {/* PRINT PREVIEW */}
                   <div className="mt-6 rounded-2xl border border-gray-700 bg-gray-900 p-4">
-                    <h3 className="mb-3 text-lg font-semibold">Print Preview</h3>
+                    <h3 className="mb-3 text-lg font-semibold">
+                      Print Preview
+                    </h3>
 
                     <div className="mb-4 flex gap-2">
                       <button
@@ -1184,21 +1451,19 @@ const printPageHeight =
                           aspectRatio: `${printPageWidth} / ${printPageHeight}`,
                         }}
                       >
-                        {result && (
-                          <img
-                            src={
-                              printPreviewType === "colour"
-                                ? getPreviewUrl(result.preview_url)
-                                : getPreviewUrl(result.numbered_outline_url)
-                            }
-                            alt={
-                              printPreviewType === "colour"
-                                ? "Colour pattern print preview"
-                                : "Numbered outline print preview"
-                            }
-                            className="h-[calc(100%-24px)] w-[calc(100%-24px)] object-contain"
-                          />
-                        )}
+                        <img
+                          src={
+                            printPreviewType === "colour"
+                              ? getPreviewUrl(result.preview_url)
+                              : getPreviewUrl(result.numbered_outline_url)
+                          }
+                          alt={
+                            printPreviewType === "colour"
+                              ? "Colour pattern print preview"
+                              : "Numbered outline print preview"
+                          }
+                          className="h-[calc(100%-24px)] w-[calc(100%-24px)] object-contain"
+                        />
                       </div>
                     </div>
 
@@ -1206,15 +1471,19 @@ const printPageHeight =
                       {printPageWidth} cm × {printPageHeight} cm · {printOrientation}
                     </p>
                   </div>
-                  {/* DOWNLOAD BUTTONS - ONE COPY ONLY */}
-                  {/* PRINT SETTINGS AND DOWNLOADS */}
+
                   {/* PRINT SETTINGS AND DOWNLOADS */}
                   <div className="mt-6 rounded-2xl border border-gray-700 bg-gray-900 p-4">
-                    <h3 className="mb-4 text-lg font-semibold">Print-Ready Pattern</h3>
+                    <h3 className="mb-4 text-lg font-semibold">
+                      Print-Ready Pattern
+                    </h3>
 
                     <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                       <div>
-                        <label className="mb-2 block text-sm">Paper Size</label>
+                        <label className="mb-2 block text-sm">
+                          Paper Size
+                        </label>
+
                         <select
                           value={printPaperSize}
                           onChange={(e) => setPrintPaperSize(e.target.value)}
@@ -1230,11 +1499,16 @@ const printPageHeight =
                       </div>
 
                       <div>
-                        <label className="mb-2 block text-sm">Orientation</label>
+                        <label className="mb-2 block text-sm">
+                          Orientation
+                        </label>
+
                         <select
                           value={printOrientation}
                           onChange={(e) =>
-                            setPrintOrientation(e.target.value as "portrait" | "landscape")
+                            setPrintOrientation(
+                              e.target.value as "portrait" | "landscape"
+                            )
                           }
                           className="w-full rounded-lg border border-gray-600 bg-gray-800 p-3"
                         >
@@ -1247,7 +1521,10 @@ const printPageHeight =
                     {printPaperSize === "CUSTOM" && (
                       <div className="mt-4 grid grid-cols-2 gap-4">
                         <div>
-                          <label className="mb-2 block text-sm">Width (cm)</label>
+                          <label className="mb-2 block text-sm">
+                            Width (cm)
+                          </label>
+
                           <input
                             type="number"
                             min="1"
@@ -1259,7 +1536,10 @@ const printPageHeight =
                         </div>
 
                         <div>
-                          <label className="mb-2 block text-sm">Height (cm)</label>
+                          <label className="mb-2 block text-sm">
+                            Height (cm)
+                          </label>
+
                           <input
                             type="number"
                             min="1"
@@ -1278,16 +1558,16 @@ const printPageHeight =
 
                     <div className="mt-5 flex flex-wrap gap-3">
                       <a
-                        href={result.is_local ? result.preview_url : `${API_BASE}/download-print-colour/${result.image_id}?paper_size=${printPaperSize}&orientation=${printOrientation}${printPaperSize === "CUSTOM" ? `&width_cm=${customWidthCm}&height_cm=${customHeightCm}` : ""}`}
-                        download={result.is_local ? "tufting_colour_pattern.png" : undefined}
+                        href={result.preview_url}
+                        download="tufting_colour_pattern.png"
                         className="rounded-xl bg-blue-700 px-4 py-3 text-center text-sm font-semibold hover:bg-blue-600"
                       >
                         Download Print Colour PNG
                       </a>
 
                       <a
-                        href={result.is_local ? result.numbered_outline_url : `${API_BASE}/download-print-outline/${result.image_id}?paper_size=${printPaperSize}&orientation=${printOrientation}${printPaperSize === "CUSTOM" ? `&width_cm=${customWidthCm}&height_cm=${customHeightCm}` : ""}`}
-                        download={result.is_local ? "tufting_numbered_outline.png" : undefined}
+                        href={result.numbered_outline_url}
+                        download="tufting_numbered_outline.png"
                         className="rounded-xl bg-green-700 px-4 py-3 text-center text-sm font-semibold hover:bg-green-600"
                       >
                         Download Print Outline PNG
@@ -1319,16 +1599,11 @@ const printPageHeight =
                         <div className="flex items-center gap-3">
                           <span
                             className="h-10 w-10 shrink-0 rounded-lg border border-gray-500"
-                            style={{
-                              backgroundColor: yarn.yarn_hex,
-                            }}
+                            style={{ backgroundColor: yarn.yarn_hex }}
                           />
 
                           <div className="min-w-0">
-                            <p className="font-semibold">
-                              {yarn.yarn_id}
-                            </p>
-
+                            <p className="font-semibold">{yarn.yarn_id}</p>
                             <p className="truncate text-sm text-gray-400">
                               {yarn.yarn_name}
                             </p>
@@ -1352,10 +1627,7 @@ const printPageHeight =
                             className="w-full rounded-lg border border-gray-600 bg-gray-950 px-3 py-2 text-sm text-white disabled:opacity-50"
                           >
                             {YARN_PALETTE.map((option) => (
-                              <option
-                                key={option.id}
-                                value={option.id}
-                              >
+                              <option key={option.id} value={option.id}>
                                 {option.id} - {option.name}
                               </option>
                             ))}
@@ -1380,25 +1652,17 @@ const printPageHeight =
 
                   <div className="space-y-2 text-sm text-gray-300">
                     <p>
-                      <span className="text-gray-500">
-                        Image ID:
-                      </span>{" "}
-                      <span className="break-all">
-                        {result.image_id}
-                      </span>
+                      <span className="text-gray-500">Image ID:</span>{" "}
+                      <span className="break-all">{result.image_id}</span>
                     </p>
 
                     <p>
-                      <span className="text-gray-500">
-                        Selected colours:
-                      </span>{" "}
+                      <span className="text-gray-500">Selected colours:</span>{" "}
                       {result.total_yarn_colours}
                     </p>
 
                     <p>
-                      <span className="text-gray-500">
-                        Total regions:
-                      </span>{" "}
+                      <span className="text-gray-500">Total regions:</span>{" "}
                       {result.total_regions}
                     </p>
 
@@ -1411,7 +1675,7 @@ const printPageHeight =
                   </div>
 
                   <a
-                    href={getPreviewUrl(result.project_json_url)}
+                    href={result.project_json_url}
                     download={`${result.image_id}_project.json`}
                     className="mt-5 inline-flex rounded-lg bg-purple-700 px-4 py-3 text-sm font-semibold hover:bg-purple-600"
                   >
